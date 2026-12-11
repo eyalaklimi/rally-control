@@ -7,9 +7,16 @@
  * value 3 = home, 3+N = save preset N, 11+N = go to preset N.
  * After a USB plug-in the camera homes; the app waits, then recalls the preset.
  *
+ * "Focus on me": reads the camera's video, scores sharpness inside a circle in
+ * the middle of the frame (where the user's face is), sweeps focus and locks
+ * the sharpest value. Video is read only while the panel is open, during a
+ * search, or (optional auto-refocus) while another app already uses the camera.
+ *
  * Build with build.sh.
  */
+#import <AVFoundation/AVFoundation.h>
 #import <Cocoa/Cocoa.h>
+#include <os/lock.h>
 #include <IOKit/IOCFPlugIn.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/usb/IOUSBLib.h>
@@ -392,6 +399,197 @@ static void queue_value(_Atomic int *slot, int v, int sel) {
     });
 }
 
+
+/* ============================================================ sharpness */
+/* Filled from the video thread, read from gq and the main thread. */
+
+static os_unfair_lock gSL = OS_UNFAIR_LOCK_INIT;
+static double gEma, gWinSum, gRef;
+static int gWinN;
+static uint64_t gFrames;
+static _Atomic int gCancel; /* set by the Cancel button during Focus on me */
+
+/* Mean squared gradient inside a centered circle (diameter 30% of the frame
+   height), divided by mean brightness squared so exposure changes matter less. */
+static double frame_sharpness(CVPixelBufferRef pb) {
+    double g = 0, m = 0;
+    long n = 0;
+    if (!pb || !CVPixelBufferIsPlanar(pb)) return -1;
+    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    long w = (long)CVPixelBufferGetWidthOfPlane(pb, 0), h = (long)CVPixelBufferGetHeightOfPlane(pb, 0);
+    long st = (long)CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    long r = h * 15 / 100, cx = w / 2, cy = h / 2;
+    if (y) {
+        for (long j = cy - r; j <= cy + r; j++) {
+            if (j < 1 || j >= h - 1) continue;
+            const uint8_t *row = y + j * st;
+            long dy = j - cy;
+            for (long i = cx - r; i <= cx + r; i++) {
+                long dx = i - cx;
+                if (i < 1 || i >= w - 1 || dx * dx + dy * dy > r * r) continue;
+                int gx = row[i + 1] - row[i - 1], gy = row[i + st] - row[i - st];
+                g += gx * gx + gy * gy;
+                m += row[i];
+                n++;
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    if (!n) return -1;
+    m /= n;
+    return 100.0 * (g / n) / (m * m + 1.0);
+}
+
+static void sharp_add(double v) {
+    os_unfair_lock_lock(&gSL);
+    gEma = gFrames ? gEma * 0.85 + v * 0.15 : v;
+    gWinSum += v;
+    gWinN++;
+    gFrames++;
+    os_unfair_lock_unlock(&gSL);
+}
+
+static void sharp_clear(void) {
+    os_unfair_lock_lock(&gSL);
+    gEma = gWinSum = 0;
+    gWinN = 0;
+    gFrames = 0;
+    os_unfair_lock_unlock(&gSL);
+}
+
+static void sharp_window_start(void) {
+    os_unfair_lock_lock(&gSL);
+    gWinSum = 0;
+    gWinN = 0;
+    os_unfair_lock_unlock(&gSL);
+}
+
+static double sharp_window(void) {
+    os_unfair_lock_lock(&gSL);
+    double v = gWinN ? gWinSum / gWinN : -1;
+    os_unfair_lock_unlock(&gSL);
+    return v;
+}
+
+static double sharp_now(uint64_t *frames) {
+    os_unfair_lock_lock(&gSL);
+    double v = gEma;
+    if (frames) *frames = gFrames;
+    os_unfair_lock_unlock(&gSL);
+    return v;
+}
+
+static double sharp_ref(void) {
+    os_unfair_lock_lock(&gSL);
+    double v = gRef;
+    os_unfair_lock_unlock(&gSL);
+    return v;
+}
+
+static void sharp_set_ref(double v) {
+    os_unfair_lock_lock(&gSL);
+    gRef = v;
+    os_unfair_lock_unlock(&gSL);
+}
+
+/* Sets focus, lets the lens and the video catch up, then averages a few frames. */
+static double measure_at(int f) {
+    char msg[96];
+    set16(CT_FOCUS, f);
+    S.fcur = f; /* the panel follows the search */
+    snprintf(msg, sizeof msg, "Focusing on you... trying %d", f);
+    set_status(msg);
+    usleep(300 * 1000);
+    sharp_window_start();
+    usleep(250 * 1000);
+    return sharp_window();
+}
+
+#define CANCELLED() (atomic_load(&gCancel))
+
+/* Puts the saved focus back after a cancelled search. */
+static BOOL focus_cancelled(int saved) {
+    char msg[96];
+    set16(CT_FOCUS, saved);
+    read_now();
+    S.busy = NO;
+    snprintf(msg, sizeof msg, "Cancelled - focus back to %d", saved);
+    set_status(msg);
+    return NO;
+}
+
+/* Runs on gq. The video must already be running. Returns NO if no video came
+   or the search was cancelled (then the saved focus is put back). */
+static BOOL focus_on_me(void) {
+    uint64_t frames = 0;
+    int lo = S.fmin, hi = S.fmax > S.fmin ? S.fmax : 255, f0 = (int)[D() integerForKey:@"focusValue"];
+    int saved = f0;
+    if (!S.connected) return NO;
+    atomic_store(&gCancel, 0);
+    S.busy = YES;
+    set_status("Waiting for video (allow camera access if asked)...");
+    for (int i = 0; i < 150 && !CANCELLED(); i++) {
+        sharp_now(&frames);
+        if (frames >= 5) break;
+        usleep(100 * 1000);
+    }
+    if (CANCELLED()) return focus_cancelled(saved);
+    if (frames < 5) {
+        S.busy = NO;
+        set_status("No video from the camera - check camera access");
+        return NO;
+    }
+    set_status("Focusing on you...");
+    set_af(0);
+    get16(CT_FOCUS, GET_CUR, &f0);
+
+    /* coarse sweep around the current value, extended while it keeps improving */
+    int bf = f0;
+    double best = -1;
+    int a = f0 - 40 < lo ? lo : f0 - 40, b = f0 + 40 > hi ? hi : f0 + 40;
+    for (int f = a; f <= b; f += 10) {
+        if (CANCELLED()) return focus_cancelled(saved);
+        double v = measure_at(f);
+        if (v > best) { best = v; bf = f; }
+    }
+    for (int dir = -1; dir <= 1; dir += 2) {
+        int edge = dir < 0 ? a : b;
+        if (bf != edge) continue;
+        for (int k = 0, f = edge + dir * 10; k < 10 && f >= lo && f <= hi; k++, f += dir * 10) {
+            if (CANCELLED()) return focus_cancelled(saved);
+            double v = measure_at(f);
+            if (v <= best) break;
+            best = v;
+            bf = f;
+        }
+    }
+    /* fine sweep */
+    int c = bf;
+    for (int f = c - 8; f <= c + 8; f += 2) {
+        if (f < lo || f > hi || f == c) continue;
+        if (CANCELLED()) return focus_cancelled(saved);
+        double v = measure_at(f);
+        if (v > best) { best = v; bf = f; }
+    }
+    set16(CT_FOCUS, bf);
+    [D() setInteger:bf forKey:@"focusValue"];
+    [D() setBool:YES forKey:@"focusLocked"];
+    usleep(300 * 1000);
+    sharp_window_start();
+    usleep(400 * 1000);
+    double ref = sharp_window();
+    sharp_set_ref(ref > 0 ? ref : best);
+    [D() setDouble:sharp_ref() forKey:@"sharpRef"];
+    read_now();
+    S.busy = NO;
+    char msg[96];
+    S.fcur = bf;
+    snprintf(msg, sizeof msg, "Focused on you: %d (saved)", bf);
+    set_status(msg);
+    return YES;
+}
+
 /* ================================================================== UI */
 
 @interface HoldButton : NSButton
@@ -413,6 +611,114 @@ static void queue_value(_Atomic int *slot, int v, int sel) {
 }
 @end
 
+
+/* Reads the Rally's video without changing its format. use/unuse count users. */
+@interface Eye : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property (strong) AVCaptureSession *session;
+@property (strong) dispatch_queue_t q;
+@property int users;
+@property BOOL denied;
+- (void)use;
+- (void)unuse;
+- (void)tick;
+@end
+
+static AVCaptureDevice *find_rally(void) {
+    NSArray<AVCaptureDeviceType> *types;
+    if (@available(macOS 14.0, *)) types = @[ AVCaptureDeviceTypeExternal ];
+    else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        types = @[ AVCaptureDeviceTypeExternalUnknown ];
+#pragma clang diagnostic pop
+    }
+    AVCaptureDeviceDiscoverySession *ds = [AVCaptureDeviceDiscoverySession
+        discoverySessionWithDeviceTypes:types mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified];
+    for (AVCaptureDevice *d in ds.devices) {
+        if ([d.modelID containsString:@"VendorID_1133 ProductID_2177"] ||
+            [d.localizedName rangeOfString:@"Rally" options:NSCaseInsensitiveSearch].location != NSNotFound)
+            return d;
+    }
+    return nil;
+}
+
+@implementation Eye
+
+- (instancetype)init {
+    if ((self = [super init])) self.q = dispatch_queue_create("rally.video", DISPATCH_QUEUE_SERIAL);
+    return self;
+}
+
+- (void)use {
+    if (self.users++ == 0) [self start];
+}
+
+- (void)unuse {
+    if (self.users > 0 && --self.users == 0) [self stop];
+}
+
+- (void)start {
+    AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (st == AVAuthorizationStatusNotDetermined) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL ok) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.users > 0 && !self.session) [self start];
+            });
+        }];
+        return;
+    }
+    self.denied = st != AVAuthorizationStatusAuthorized;
+    if (self.denied || self.session) return;
+    AVCaptureDevice *d = find_rally();
+    if (!d) return;
+    AVCaptureDeviceInput *in = [AVCaptureDeviceInput deviceInputWithDevice:d error:nil];
+    if (!in) return;
+    /* Leave the camera's current format alone (Zoom may be using it): remember
+       it, and put it back if joining the session changed it. */
+    AVCaptureDeviceFormat *fmt = d.activeFormat;
+    CMTime minDur = d.activeVideoMinFrameDuration;
+    AVCaptureSession *s = [[AVCaptureSession alloc] init];
+    [s beginConfiguration];
+    if (![s canAddInput:in]) { [s commitConfiguration]; return; }
+    [s addInput:in];
+    if (d.activeFormat != fmt && [d lockForConfiguration:nil]) {
+        d.activeFormat = fmt;
+        d.activeVideoMinFrameDuration = minDur;
+        [d unlockForConfiguration];
+    }
+    AVCaptureVideoDataOutput *o = [[AVCaptureVideoDataOutput alloc] init];
+    o.alwaysDiscardsLateVideoFrames = YES;
+    o.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
+    [o setSampleBufferDelegate:self queue:self.q];
+    if ([s canAddOutput:o]) [s addOutput:o];
+    [s commitConfiguration];
+    self.session = s;
+    sharp_clear();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ [s startRunning]; });
+}
+
+- (void)stop {
+    AVCaptureSession *s = self.session;
+    self.session = nil;
+    if (s) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [s stopRunning]; });
+}
+
+/* Called every few seconds: restarts video after an unplug or an error. */
+- (void)tick {
+    if (self.users > 0 && (!self.session || !self.session.running)) {
+        [self stop];
+        [self start];
+    }
+}
+
+- (void)captureOutput:(AVCaptureOutput *)o didOutputSampleBuffer:(CMSampleBufferRef)sb
+       fromConnection:(AVCaptureConnection *)c {
+    double v = frame_sharpness(CMSampleBufferGetImageBuffer(sb));
+    if (v >= 0) sharp_add(v);
+}
+
+@end
+
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate>
 @property (strong) NSStatusItem *item;
 @property (strong) NSPopover *pop;
@@ -422,6 +728,15 @@ static void queue_value(_Atomic int *slot, int v, int sel) {
 @property (strong) NSStackView *root, *more;
 @property (strong) NSMutableArray<NSControl *> *needCamera;
 @property (strong) NSMenu *gear;
+@property (strong) Eye *eye;
+@property (strong) NSTextField *sharpLabel;
+@property (strong) NSLevelIndicator *sharpBar;
+@property (strong) NSButton *focusMe;
+@property (strong) NSTimer *uiTimer;
+@property double lowSince, lastSearch;
+@property BOOL watching, searching;
+@property (copy) NSString *lastStatus;
+@property double statusAt;
 - (void)show:(CamState)s;
 @end
 
@@ -451,8 +766,11 @@ static NSImage *sym(NSString *name) { return [NSImage imageWithSystemSymbolName:
         if (r.processIdentifier != NSProcessInfo.processInfo.processIdentifier) { [NSApp terminate:nil]; return; }
     [D() registerDefaults:@{
         @"focusLocked" : @YES, @"focusValue" : @111, @"homingWait" : @10, @"autoRestore" : @YES,
-        @"revPan" : @NO, @"revTilt" : @NO, @"preset" : @1, @"showMore" : @NO
+        @"revPan" : @NO, @"revTilt" : @NO, @"preset" : @1, @"showMore" : @NO, @"autoRefocus" : @NO,
+        @"sharpRef" : @0
     }];
+    sharp_set_ref([D() doubleForKey:@"sharpRef"]);
+    self.eye = [[Eye alloc] init];
     /* first run: open at login, which the gear menu can turn off */
     if (![D() boolForKey:@"loginSetUp"]) {
         if (![self loginEnabled]) [self toggleLogin:nil];
@@ -490,6 +808,8 @@ static NSImage *sym(NSString *name) { return [NSImage imageWithSystemSymbolName:
             if (S.connected && !S.busy && !gMoveDir && !atomic_load(&gEditing) && [D() boolForKey:@"focusLocked"])
                 apply_focus();
         });
+        [self watch];
+        [self.eye tick];
     }];
     [[[NSWorkspace sharedWorkspace] notificationCenter] addObserverForName:NSWorkspaceDidWakeNotification object:nil
         queue:nil usingBlock:^(NSNotification *x) { dispatch_async(gq, ^{ apply_focus(); publish(); }); }];
@@ -539,6 +859,21 @@ static NSImage *sym(NSString *name) { return [NSImage imageWithSystemSymbolName:
     row.spacing = 4;
     [row.widthAnchor constraintEqualToConstant:W].active = YES;
     [v addArrangedSubview:row];
+    self.focusMe = [NSButton buttonWithTitle:@"Focus on me" target:self action:@selector(focusOnMe:)];
+    self.sharpLabel = label(@"Sharpness  -", 11, NO);
+    self.sharpLabel.alignment = NSTextAlignmentRight;
+    NSStackView *fr = [NSStackView stackViewWithViews:@[ self.focusMe, [NSView new], self.sharpLabel ]];
+    [fr.widthAnchor constraintEqualToConstant:W].active = YES;
+    [v addArrangedSubview:fr];
+    self.sharpBar = [[NSLevelIndicator alloc] init];
+    self.sharpBar.levelIndicatorStyle = NSLevelIndicatorStyleContinuousCapacity;
+    self.sharpBar.minValue = 0;
+    self.sharpBar.maxValue = 120;
+    self.sharpBar.warningValue = 85;
+    self.sharpBar.criticalValue = 70;
+    [self.sharpBar.widthAnchor constraintEqualToConstant:W].active = YES;
+    [self.sharpBar.heightAnchor constraintEqualToConstant:8].active = YES;
+    [v addArrangedSubview:self.sharpBar];
     self.status = label(@"", 11, NO);
     self.status.textColor = NSColor.secondaryLabelColor;
     [v addArrangedSubview:self.status];
@@ -637,10 +972,86 @@ static NSImage *sym(NSString *name) { return [NSImage imageWithSystemSymbolName:
     [self.pop.contentViewController.view.window makeKeyWindow];
     dispatch_async(dispatch_get_main_queue(), ^{ [self fitPopover]; });
     dispatch_async(gq, ^{ read_now(); publish(); });
+    [self.eye use];
+    [self.uiTimer invalidate];
+    self.uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(showSharpness)
+                                                  userInfo:nil repeats:YES];
+    [self showSharpness];
+}
+
+/* Sharpness relative to the value just after the last "Focus on me" or Save
+   (100% = as sharp as then). Before any reference it shows the raw score. */
+- (void)showSharpness {
+    uint64_t frames = 0;
+    if (NSDate.timeIntervalSinceReferenceDate - self.statusAt > 5 && self.statusAt > 0) {
+        self.statusAt = 0;
+        publish(); /* let the status line fall back to "Locked at N" */
+    }
+    double v = sharp_now(&frames), ref = sharp_ref();
+    if (self.eye.denied) {
+        self.sharpLabel.stringValue = @"Camera access off";
+        self.sharpBar.doubleValue = 0;
+    } else if (!frames) {
+        self.sharpLabel.stringValue = @"Sharpness  -";
+        self.sharpBar.doubleValue = 0;
+    } else if (ref > 0) {
+        double pct = 100.0 * v / ref;
+        self.sharpLabel.stringValue = [NSString stringWithFormat:@"Sharpness  %.0f%%", pct];
+        self.sharpBar.doubleValue = pct > 120 ? 120 : pct;
+    } else {
+        self.sharpLabel.stringValue = [NSString stringWithFormat:@"Sharpness  %.1f", v];
+        self.sharpBar.doubleValue = 0;
+    }
+}
+
+/* Auto-refocus: only while another app (a call) already uses the camera, so this
+   app never turns the camera on by itself. Refocuses after 6 s below 70%. */
+- (void)watch {
+    AVCaptureDevice *d = [D() boolForKey:@"autoRefocus"] && S.connected ? find_rally() : nil;
+    BOOL want = d && d.inUseByAnotherApplication && !self.eye.denied;
+    if (want != self.watching) {
+        self.watching = want;
+        if (want) [self.eye use]; else [self.eye unuse];
+        self.lowSince = 0;
+    }
+    if (!want || S.busy || atomic_load(&gEditing)) return;
+    uint64_t frames = 0;
+    double v = sharp_now(&frames), ref = sharp_ref(), now = NSDate.timeIntervalSinceReferenceDate;
+    if (frames < 30 || ref <= 0 || v >= 0.7 * ref) { self.lowSince = 0; return; }
+    if (!self.lowSince) { self.lowSince = now; return; }
+    if (now - self.lowSince > 6 && now - self.lastSearch > 30) {
+        self.lowSince = 0;
+        [self focusOnMe:nil];
+    }
+}
+
+- (void)focusOnMe:(id)sender {
+    if (self.searching) { /* the button reads Cancel during a search */
+        atomic_store(&gCancel, 1);
+        self.focusMe.enabled = NO;
+        return;
+    }
+    self.searching = YES;
+    self.focusMe.title = @"Cancel";
+    self.lastSearch = NSDate.timeIntervalSinceReferenceDate;
+    atomic_store(&gEditing, 0);
+    self.saveFocus.enabled = NO;
+    [self.eye use];
+    dispatch_async(gq, ^{
+        focus_on_me();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.searching = NO;
+            [self.eye unuse];
+            publish();
+        });
+    });
 }
 
 /* Closing without Save puts the saved focus back. */
 - (void)popoverDidClose:(NSNotification *)n {
+    [self.uiTimer invalidate];
+    self.uiTimer = nil;
+    [self.eye unuse];
     if (!atomic_exchange(&gEditing, 0)) return;
     self.saveFocus.enabled = NO;
     dispatch_async(gq, ^{ apply_focus(); publish(); });
@@ -648,11 +1059,19 @@ static NSImage *sym(NSString *name) { return [NSImage imageWithSystemSymbolName:
 
 - (void)show:(CamState)s {
     BOOL locked = [D() boolForKey:@"focusLocked"], editing = atomic_load(&gEditing);
-    if (!s.connected || s.busy) self.status.stringValue = [NSString stringWithUTF8String:s.status];
+    /* A new message (e.g. "Focused on you: 96") stays up for 5 s, then the
+       line goes back to the current state. */
+    NSString *msg = [NSString stringWithUTF8String:s.status];
+    double now = NSDate.timeIntervalSinceReferenceDate;
+    if (![msg isEqualToString:self.lastStatus ?: @""]) { self.lastStatus = msg; self.statusAt = now; }
+    if (!s.connected || s.busy || now - self.statusAt < 5) self.status.stringValue = msg;
     else if (editing) self.status.stringValue = @"Not saved yet";
-    else self.status.stringValue = locked ? @"Locked" : @"Autofocus on";
+    else self.status.stringValue = locked
+        ? [NSString stringWithFormat:@"Locked at %ld", (long)[D() integerForKey:@"focusValue"]] : @"Autofocus on";
     BOOL on = s.connected && !s.busy;
     for (NSControl *c in self.needCamera) c.enabled = on;
+    self.focusMe.title = self.searching ? @"Cancel" : @"Focus on me";
+    self.focusMe.enabled = s.connected && (!s.busy || self.searching);
     self.item.button.appearsDisabled = !s.connected;
     if (s.connected) {
         self.focusSlider.minValue = s.fmin;
@@ -661,7 +1080,9 @@ static NSImage *sym(NSString *name) { return [NSImage imageWithSystemSymbolName:
         self.zoomSlider.minValue = s.zmin;
         self.zoomSlider.maxValue = s.zmax;
         if (atomic_load(&gPendingZoom) == -1 && idle) self.zoomSlider.intValue = s.zcur;
-        if (!editing && atomic_load(&gPendingFocus) == -1 && idle)
+        if (self.searching && s.busy)
+            self.focusSlider.intValue = s.fcur; /* show each value Focus on me tries */
+        else if (!editing && atomic_load(&gPendingFocus) == -1 && idle)
             self.focusSlider.intValue = locked ? (int)[D() integerForKey:@"focusValue"] : s.fcur;
     }
     self.focusLabel.stringValue = [NSString stringWithFormat:@"Focus  %d", self.focusSlider.intValue];
@@ -686,6 +1107,12 @@ static NSImage *sym(NSString *name) { return [NSImage imageWithSystemSymbolName:
 }
 
 - (void)saveFocusValue:(id)sender {
+    uint64_t frames = 0;
+    double v = sharp_now(&frames);
+    if (frames > 10 && v > 0) {
+        sharp_set_ref(v); /* this focus is the new 100% */
+        [D() setDouble:v forKey:@"sharpRef"];
+    }
     [D() setInteger:self.focusSlider.intValue forKey:@"focusValue"];
     [D() setBool:YES forKey:@"focusLocked"];
     atomic_store(&gEditing, 0);
@@ -739,6 +1166,8 @@ static NSImage *sym(NSString *name) { return [NSImage imageWithSystemSymbolName:
     [m removeAllItems];
     [self add:@"Open at login" action:@selector(toggleLogin:) state:[self loginEnabled] to:m];
     [self add:@"Use autofocus instead" action:@selector(toggleAutofocus:) state:![D() boolForKey:@"focusLocked"] to:m];
+    [self add:@"Refocus on me when I move (during calls)" action:@selector(toggleAutoRefocus:)
+        state:[D() boolForKey:@"autoRefocus"] to:m];
     [m addItem:[NSMenuItem separatorItem]];
     NSMenuItem *pm = [m addItemWithTitle:@"Camera preset" action:nil keyEquivalent:@""];
     NSMenu *ps = [[NSMenu alloc] init];
@@ -765,6 +1194,7 @@ static NSImage *sym(NSString *name) { return [NSImage imageWithSystemSymbolName:
     [self add:@"Quit RallyControl" action:@selector(quit:) state:NO to:m];
 }
 
+- (void)toggleAutoRefocus:(id)s { [D() setBool:![D() boolForKey:@"autoRefocus"] forKey:@"autoRefocus"]; }
 - (void)toggleAuto:(id)s { [D() setBool:![D() boolForKey:@"autoRestore"] forKey:@"autoRestore"]; }
 - (void)toggleRevPan:(id)s { [D() setBool:![D() boolForKey:@"revPan"] forKey:@"revPan"]; }
 - (void)toggleRevTilt:(id)s { [D() setBool:![D() boolForKey:@"revTilt"] forKey:@"revTilt"]; }

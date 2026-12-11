@@ -10,19 +10,29 @@ A small macOS menu bar app for the Logi Rally camera (USB 046d:0881).
   as the remote's preset buttons.
 - Pan/tilt arrows, zoom and preset save/recall sit in a collapsed
   "Position and zoom" section.
+- "Focus on me": scores sharpness inside a circle in the middle of the picture
+  (where your face is), sweeps focus and locks the sharpest value. The panel
+  shows a live sharpness reading, 100% = as sharp as right after the last
+  Focus on me or Save.
+- Optional auto-refocus (gear menu): during calls, refocuses when the middle
+  stays below 70% for 6 seconds.
 - Opens at login (gear menu, on by default).
 
-No camera permission is needed: it talks to the camera's USB controls only,
-not its video, so it works while Zoom, Meet or Photo Booth use the camera.
+Camera access: focus, zoom and presets use the camera's USB controls only.
+Video is read (and macOS asks for camera permission) only for the sharpness
+reading and Focus on me: while the panel is open, during a search, and with
+auto-refocus on, only while another app is already using the camera. It
+never changes the camera's video format, so it can run alongside Zoom or Meet.
 
 ## Build and install
 
 Needs Apple's command line tools (`xcode-select --install`) and macOS 12+.
 
-    ./build.sh
+    bash build.sh
 
 This builds `~/Applications/RallyControl.app`, signs it ad hoc and starts it.
-Run it again after any change; settings are kept.
+Run it again after any change; settings are kept. Because each build has a
+new ad hoc signature, macOS may ask for camera permission again after a rebuild.
 
 ## Using it
 
@@ -30,10 +40,13 @@ Click the camera icon in the top bar.
 
 - Focus: drag the slider or use `--` `-` `+` `++` (steps of 10 and 1; hold to
   repeat), then Save. Closing the panel without saving restores the saved
-  focus.
+  focus. Or click Focus on me (takes about 5-8 seconds; the picture visibly
+  refocuses while it searches). The button reads Cancel during the search;
+  cancelling puts the saved focus back.
 - Position and zoom: hold an arrow to move. Go to preset / Save as preset use
   the camera's stored preset (choose which one in the gear menu).
-- Gear menu: open at login, autofocus instead of locked focus, preset number,
+- Gear menu: open at login, autofocus instead of locked focus, refocus on me
+  when I move (during calls), preset number,
   go to preset after plug-in, wait for homing (default 10 s), reverse arrows,
   quit.
 
@@ -57,6 +70,13 @@ so positions come from the camera's own presets. Preset command values:
 The preset command is undocumented by Logitech. The values come from
 [PTZControl](https://github.com/xMRi/PTZControl) (ExtensionUnit.cpp) and
 Chromium's v4l2_webcam.cc, and were confirmed on a Rally.
+
+## Sharpness score
+
+Mean squared brightness gradient inside a centered circle (diameter 30% of the
+frame height), divided by mean brightness squared so exposure changes matter
+little. Focus on me does a coarse sweep (steps of 10 around the current value,
+extended while it keeps improving), then a fine sweep (steps of 2).
 
 ## Test tools
 
